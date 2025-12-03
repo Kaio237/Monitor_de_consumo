@@ -1,0 +1,263 @@
+#include <SoftwareSerial.h>
+#include <math.h>
+
+// ================== Pinos ==================
+SoftwareSerial espSerial(2, 3);  // RX, TX
+const int PINO_TENSAO = A0;
+const int PINO_CORRENTE = A2;
+const int LED_PIN = 13;
+
+// ================== WiFi ==================
+const char* SSID = "Kaio";
+const char* SENHA = "20182060";
+const char* SERVIDOR = "192.168.1.91";
+const int PORTA = 5000;
+
+// ================== Offsets ==================
+const int offsetCorrente = 526;
+const int offsetV = 512;
+
+// ================== Constantes ==================
+const float VREF = 5.0;
+const float ADC_MAX = 1023.0;
+const float ACS_SENS = 0.066;
+const float ZMPT_FACTOR = 690.0;
+
+// ================== Parâmetros OTIMIZADOS ==================
+const int NUM_AMOSTRAS = 500;       // REDUZIDO de 1000 para 500
+const float LIMIAR_RUIDO = 0.10;    // 100mA
+const int INTERVALO_AMOSTRAS = 50;  // µs
+const int PORTA_ARDUINO = 2;        // Porta 2 para Cozinha
+
+// ================== Timing ==================
+const unsigned long INTERVALO_ENVIO = 3000;  // 5 segundos entre envios
+unsigned long ultimoEnvio = 0;
+bool wifiOK = false;
+bool primeiraConexao = true;
+
+void setup() {
+  pinMode(LED_PIN, OUTPUT);
+  Serial.begin(115200);
+  espSerial.begin(115200);
+  
+  Serial.println("=== SISTEMA DE MONITORAMENTO RÁPIDO ===");
+  Serial.println("Porta: 2 (Cozinha)");
+  Serial.println("Intervalo entre envios: 5 segundos");
+  
+  conectarWiFi();
+}
+
+// ================== Medição RÁPIDA ==================
+void medirCorrenteReal(float &correnteRMS, float &tensaoRMS) {
+  float somaV = 0.0;
+  float somaV2 = 0.0;
+  float somaI = 0.0;
+  float somaI2 = 0.0;
+  
+  // Coleta RÁPIDA de amostras
+  for (int i = 0; i < NUM_AMOSTRAS; i++) {
+    int leituraV = analogRead(PINO_TENSAO);
+    int leituraI = analogRead(PINO_CORRENTE);
+    
+    float v = (leituraV - offsetV) * (VREF / ADC_MAX);
+    float i_volts = (leituraI - offsetCorrente) * (VREF / ADC_MAX);
+    float i_amps = i_volts / ACS_SENS;
+    
+    somaV += v;
+    somaV2 += v * v;
+    somaI += i_amps;
+    somaI2 += i_amps * i_amps;
+    
+    delayMicroseconds(INTERVALO_AMOSTRAS);
+  }
+  
+  float mediaV = somaV / NUM_AMOSTRAS;
+  float mediaI = somaI / NUM_AMOSTRAS;
+  
+  float Vrms_pin = sqrt((somaV2 / NUM_AMOSTRAS) - (mediaV * mediaV));
+  correnteRMS = sqrt((somaI2 / NUM_AMOSTRAS) - (mediaI * mediaI));
+  
+  if (isnan(correnteRMS) || correnteRMS < 0) {
+    correnteRMS = 0.0;
+  }
+  
+  if (correnteRMS < LIMIAR_RUIDO) {
+    correnteRMS = 0.0;
+  }
+  
+  tensaoRMS = Vrms_pin * ZMPT_FACTOR;
+  
+  // DEBUG: Mostrar tempo de medição
+  Serial.print("Medição: ");
+  Serial.print(correnteRMS, 4);
+  Serial.print("A, ");
+  Serial.print(tensaoRMS, 1);
+  Serial.println("V");
+}
+
+// ================== WiFi OTIMIZADO ==================
+void conectarWiFi() {
+  Serial.println("Conectando WiFi...");
+  
+  // Reset rápido
+  enviarComandoRapido("AT");
+  delay(100);
+  
+  enviarComandoRapido("AT+RST");
+  delay(2000);  // Reduzido de 3000
+  
+  enviarComandoRapido("AT+CWMODE=1");
+  delay(100);
+  
+  String cmd = "AT+CWJAP=\"";
+  cmd += SSID;
+  cmd += "\",\"";
+  cmd += SENHA;
+  cmd += "\"";
+  enviarComandoRapido(cmd);
+  delay(5000);  // Reduzido de 10000
+  
+  enviarComandoRapido("AT+CIPMUX=0");
+  delay(100);
+  
+  wifiOK = true;
+  primeiraConexao = false;
+  Serial.println("WiFi OK!");
+}
+
+void enviarComandoRapido(String cmd) {
+  espSerial.println(cmd);
+  
+  // Timeout reduzido
+  unsigned long inicio = millis();
+  while (millis() - inicio < 800) {  // Timeout de 800ms
+    if (espSerial.available()) {
+      String resposta = espSerial.readString();
+      if (resposta.indexOf("OK") >= 0 || resposta.indexOf("CONNECT") >= 0) {
+        break;
+      }
+    }
+  }
+}
+
+// ================== Enviar Dados OTIMIZADO ==================
+void enviarDados(float corrente, float tensao) {
+  if (!wifiOK) {
+    Serial.println("WiFi não conectado! Tentando reconectar...");
+    conectarWiFi();
+    return;
+  }
+  
+  // Cálculos rápidos
+  float potencia = 0;
+  float fp = 0;
+  
+  if (corrente > 0.1 && tensao > 50) {
+    if (corrente < 0.3) {
+      fp = 0.95;
+      potencia = tensao * corrente * fp;
+    } else {
+      fp = 0.8;
+      potencia = tensao * corrente * fp;
+    }
+  }
+  
+  // Garantir valores positivos
+  corrente = abs(corrente);
+  potencia = abs(potencia);
+  fp = abs(fp);
+  
+  if (fp > 1.0) fp = 1.0;
+  if (fp < 0.0) fp = 0.0;
+  
+  // Criar JSON (formato exato do Flask)
+  String json = "{";
+  json += "\"porta\":2";
+  json += ",\"corrente\":";
+  json += String(corrente, 4);
+  json += ",\"tensao\":";
+  json += String(tensao, 2);
+  json += ",\"potencia\":";
+  json += String(potencia, 2);
+  json += ",\"pf\":";
+  json += String(fp, 3);
+  json += "}";
+  
+  // Conexão TCP RÁPIDA
+  String cmd = "AT+CIPSTART=\"TCP\",\"";
+  cmd += SERVIDOR;
+  cmd += "\",";
+  cmd += PORTA;
+  espSerial.println(cmd);
+  delay(300);  // Reduzido de 500
+  
+  // Preparar e enviar requisição HTTP
+  String http = "POST /enviar HTTP/1.1\r\n";
+  http += "Host: ";
+  http += SERVIDOR;
+  http += ":" + String(PORTA);
+  http += "\r\n";
+  http += "Content-Type: application/json\r\n";
+  http += "Content-Length: ";
+  http += json.length();
+  http += "\r\n\r\n";
+  http += json;
+  
+  cmd = "AT+CIPSEND=";
+  cmd += http.length();
+  espSerial.println(cmd);
+  delay(100);  // Reduzido de 300
+  
+  // Enviar dados
+  espSerial.print(http);
+  
+  // Feedback rápido
+  Serial.print("Enviado: ");
+  Serial.print(corrente, 4);
+  Serial.print("A, ");
+  Serial.print(potencia, 1);
+  Serial.println("W");
+  
+  // Fechar conexão RÁPIDO
+  delay(200);  // Tempo para enviar
+  espSerial.println("AT+CIPCLOSE");
+  
+  // LED de confirmação
+  digitalWrite(LED_PIN, HIGH);
+  delay(50);
+  digitalWrite(LED_PIN, LOW);
+}
+
+// ================== Loop Principal RÁPIDO ==================
+void loop() {
+  unsigned long agora = millis();
+  
+  // Verificar WiFi periodicamente
+  if (!wifiOK || (agora % 30000 == 0)) {  // A cada 30 segundos
+    conectarWiFi();
+  }
+  
+  // Enviar a cada 5 segundos
+  if (agora - ultimoEnvio >= INTERVALO_ENVIO) {
+    ultimoEnvio = agora;
+    
+    // Medição RÁPIDA
+    float corrente, tensao;
+    medirCorrenteReal(corrente, tensao);
+    
+    // Enviar dados
+    enviarDados(corrente, tensao);
+    
+    Serial.print("Próximo envio em: ");
+    Serial.print(INTERVALO_ENVIO / 1000);
+    Serial.println(" segundos");
+    Serial.println("------------------------");
+  }
+  
+  // Piscar LED indicando atividade
+  static unsigned long ultimoPisca = 0;
+  if (agora - ultimoPisca >= 1000) {  // Piscar a cada 1s
+    ultimoPisca = agora;
+    digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+  }
+}
